@@ -34,11 +34,76 @@ jobs:
       - name: Clone Auric
         run: git clone https://github.com/twig6943/Auric.git
 
+      - name: Privacy Strip (offline build - no kyber.gg API, no NAT port forwarding)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # 1. Remove KyberAPIService (the kyber.gg HTTP/ICMP client) from the DLL.
+          #    Safe: every call site is already commented out upstream, and nothing
+          #    outside these two files includes KyberAPIService.h.
+          Remove-Item "Auric/Source/Private/API/KyberAPIService.cpp" -Force
+          Remove-Item "Auric/Source/Public/API/KyberAPIService.h" -Force
+
+          # 2. Stub out Server::PortForwardingThread (NAT punch-through relay at
+          #    65.108.70.186, UDP bind :10001). Its only start site (Server.cpp ctor)
+          #    is already commented out; this removes the dead code + relay IP.
+          $serverCpp = "Auric/Source/Private/Core/Server.cpp"
+          $lines = @(Get-Content $serverCpp)
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -like "DWORD WINAPI Server::PortForwardingThread()*") { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "PortForwardingThread not found in Server.cpp" }
+          $end = $start
+          while ($lines[$end] -notmatch '^\}$') { $end++ }
+          $stub = @(
+            "DWORD WINAPI Server::PortForwardingThread()"
+            "{"
+            "    // Privacy strip (smoketest): NAT relay punch-through removed - offline build."
+            "    return 0;"
+            "}"
+          )
+          $new = $lines[0..($start - 1)] + $stub + $lines[($end + 1)..($lines.Count - 1)]
+          Set-Content -Path $serverCpp -Value $new -Encoding UTF8
+
+          # 3. Launcher: never auto-download the DLL from kyber.gg when it is missing,
+          #    and remove the now-dead download machinery (apiClient/threadPool/
+          #    dllUpdating/DownloadDLL body) so the exe carries no kyber.gg code.
+          $launcherCpp = "Auric/Launcher/Main.cpp"
+          $lc = @(Get-Content $launcherCpp)
+          $hit = $false
+          for ($i = 0; $i -lt $lc.Count; $i++) {
+            if ($lc[$i] -ceq "        DownloadDLL();") {
+              $lc[$i] = "        MessageBoxA(NULL, ""Kyber.dll not found next to the launcher - copy it there, then press Inject again."", ""Auric Launcher"", MB_OK);"
+              $hit = $true
+            }
+          }
+          if (-not $hit) { throw "DownloadDLL() call site not found in Launcher/Main.cpp" }
+          $lc = $lc | Where-Object { $_ -cnotmatch '^(httplib::SSLClient apiClient|std::experimental::thread_pool threadPool|bool dllUpdating)' }
+          $start = -1
+          for ($i = 0; $i -lt $lc.Count; $i++) {
+            if ($lc[$i] -ceq "void DownloadDLL()") { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "DownloadDLL() definition not found in Launcher/Main.cpp" }
+          $end = $start
+          while ($lc[$end] -notmatch '^\}$') { $end++ }
+          $stub = @(
+            "void DownloadDLL()"
+            "{"
+            "    // Privacy strip (smoketest): kyber.gg auto-download removed - bring your own Kyber.dll."
+            "}"
+          )
+          $new = $lc[0..($start - 1)] + $stub + $lc[($end + 1)..($lc.Count - 1)]
+          Set-Content -Path $launcherCpp -Value $new -Encoding UTF8
+
+          Write-Host "Privacy strip applied."
+
       - name: Build
         shell: cmd
         run: |
           call "C:\MyVS\VC\Auxiliary\Build\vcvars64.bat"
-          cmake -S Auric\ -B Auric\build -G "NMake Makefiles"
+          cmake -S Auric\ -B Auric\build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
           cmake --build Auric\build --config Release
 
       - name: Upload Dll
@@ -46,7 +111,7 @@ jobs:
         with:
           name: DLL
           path: D:/a/Auric/Auric/Auric/build/Kyber.dll
-          
+
       - name: Upload Launcher
         uses: actions/upload-artifact@v4
         with:
