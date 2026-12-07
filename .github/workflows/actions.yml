@@ -99,6 +99,51 @@ jobs:
 
           Write-Host "Privacy strip applied."
 
+      - name: One-Player Patch (SkipLobby/SkipPreRound/LobbyThreshold at injection time)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Mirrors Nuuby4's Auric fork (Program::Initialize, commit 81a8531):
+          # write the WhiteShark lobby settings at injection time, before any
+          # level loads, so a 1-player server never waits in the lobby/pre-round.
+          # Identifier "Whiteshark" matches ServerSettingsWindow.cpp:32 /
+          # Server.cpp:507 (proven working on retail 1.0.7 in the v2 smoke test).
+          $progCpp = "Auric/Source/Private/Core/Program.cpp"
+          $lines = @(Get-Content $progCpp)
+
+          if (($lines -join "`n") -like "*One-Player Patch*") {
+            Write-Host "One-Player Patch already present - skipping."
+          } else {
+            $idx = -1
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -like "*m_server->ClientPlayerManagerCtr();*") { $idx = $i; break }
+            }
+            if ($idx -lt 0) { throw "Anchor line 'm_server->ClientPlayerManagerCtr();' not found in Program.cpp" }
+
+            $patch = @(
+              ""
+              "    // ---- One-Player Patch (auric-smoketest-v3) ----"
+              "    // Force the WhiteShark lobby settings at injection time (before any"
+              "    // level loads). Same writes as Nuuby4's Auric fork Program::Initialize"
+              "    // (commit 81a8531). Without this, Auric only sets them once the client"
+              "    // is already Ingame (Server.cpp InitializeGameSettings) - too late:"
+              "    // the game already decided to wait for players when the level loaded."
+              '    if (WSGameSettings* wsSettings = Settings<WSGameSettings>("Whiteshark"))'
+              "    {"
+              "        wsSettings->SkipLobby = true;"
+              "        wsSettings->SkipPreRound = true;"
+              "        wsSettings->LobbyThreshold = 1;"
+              "        wsSettings->LobbyMaxTeamDiff = 1;"
+              '        KYBER_LOG(LogLevel::Info, "One-Player Patch: SkipLobby + SkipPreRound on, LobbyThreshold = 1");'
+              "    }"
+              "    // ---- End One-Player Patch ----"
+            )
+            $new = $lines[0..$idx] + $patch + $lines[($idx + 1)..($lines.Count - 1)]
+            Set-Content -Path $progCpp -Value $new -Encoding UTF8
+            Write-Host "One-Player Patch inserted after Program.cpp line $($idx + 1)."
+          }
+
       - name: Build
         shell: cmd
         run: |
